@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Painel Sem Giro — atualizar</title>
+<style>
+  body{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;max-width:420px;margin:40px auto;padding:20px;line-height:1.5}
+  label{display:block;font-size:13px;font-weight:600;margin:14px 0 6px}
+  input,button{width:100%;padding:12px;margin:4px 0;font-size:16px;box-sizing:border-box}
+  button{cursor:pointer}
+  #m{white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h2>Painel Sem Giro — atualizar</h2>
+<p>Página de atualização do Verbienen. A senha e o arquivo novo ficam só neste navegador: nada é enviado para nenhum servidor. Ao confirmar, baixa o <b>index_novo.html</b> já criptografado e conferido.</p>
+<form id="f">
+  <label for="u">Usuário</label>
+  <input type="text" id="u" autocomplete="username" autocapitalize="none" spellcheck="false">
+  <label for="s">Senha</label>
+  <input type="password" id="s" autocomplete="current-password">
+  <label for="arq">Página nova do painel (arquivo .html)</label>
+  <input type="file" id="arq" accept=".html,text/html">
+  <button type="submit" id="b">Gerar index_novo.html</button>
+</form>
+<p id="m"></p>
+<script>
+const bytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+const enc = buf => { let s = ""; const a = new Uint8Array(buf);
+  for (let i = 0; i < a.length; i += 32768) s += String.fromCharCode(...a.subarray(i, i + 32768));
+  return btoa(s); };
+
+async function gzip(buf) {
+  const fluxo = new Blob([buf]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(fluxo).arrayBuffer());
+}
+async function gunzip(buf) {
+  const fluxo = new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(fluxo).arrayBuffer());
+}
+function iguais(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+async function gerar(ev) {
+  ev.preventDefault();
+  const m = document.getElementById("m"), btn = document.getElementById("b");
+  const login = document.getElementById("u").value.trim().toLowerCase();
+  const senhaEl = document.getElementById("s");
+  const arq = document.getElementById("arq").files[0];
+  btn.disabled = true; m.textContent = "Gerando...";
+  try {
+    if (!login || !senhaEl.value) throw new Error("Digite usuário e senha.");
+    if (!arq) throw new Error("Selecione o arquivo .html da página nova.");
+    // casca atual do site (mesma origem): usuários, iterações e modelo do index
+    const resp = await fetch("index.html?atualizar=" + Date.now(), { cache: "no-store" });
+    if (!resp.ok) throw new Error("Não consegui ler o index.html atual (" + resp.status + ").");
+    const shell = await resp.text();
+    const users = JSON.parse(shell.match(/const USERS = (\[.*?\]), IV =/s)[1]);
+    const iter = Number(shell.match(/ITER = (\d+)/)[1]);
+    const ivAtual = shell.match(/, IV = "([^"]+)"/)[1];
+    const dadosAtual = shell.match(/, DADOS = "([^"]+)"/)[1];
+    const u = users.find(x => x.id === login);
+    if (!u) throw new Error("Usuário não encontrado.");
+    if (!u.master) throw new Error("Só o usuário principal pode gerar a atualização.");
+    // senha -> chave que abre a chave-mestra (igual ao login do painel)
+    const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(senhaEl.value), "PBKDF2", false, ["deriveKey"]);
+    const kw = await crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: bytes(u.sal), iterations: iter, hash: "SHA-256" },
+      material, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    const bruta = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes(u.iv) }, kw, bytes(u.wk));
+    senhaEl.value = "";
+    const chave = await crypto.subtle.importKey("raw", bruta, "AES-GCM", false, ["encrypt", "decrypt"]);
+    // confere a senha abrindo o painel atual antes de gerar qualquer coisa
+    const claroAtual = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes(ivAtual) }, chave, bytes(dadosAtual));
+    await gunzip(claroAtual);
+    // criptografa a página nova
+    const pagina = new Uint8Array(await arq.arrayBuffer());
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const dados = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, chave, await gzip(pagina));
+    // autoteste: abre o que acabou de gerar e compara byte a byte com o arquivo
+    const volta = await gunzip(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, chave, dados));
+    if (!iguais(volta, pagina)) throw new Error("Autoteste falhou: o arquivo gerado não confere.");
+    const out = shell
+      .replace(/, IV = "[^"]+"/, ', IV = "' + enc(iv) + '"')
+      .replace(/, DADOS = "[^"]+"/, ', DADOS = "' + enc(dados) + '"');
+    if (out.includes(dadosAtual)) throw new Error("Não consegui trocar os dados na casca.");
+    const texto = new TextDecoder().decode(pagina);
+    const ger = texto.match(/"gerado_em":\s*"([^"]+)"/);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([out], { type: "text/html" }));
+    a.download = "index_novo.html";
+    a.click();
+    m.textContent = "OK — index_novo.html gerado e conferido" +
+      (ger ? " (painel gerado em " + ger[1] + ")" : "") +
+      ", " + out.length + " bytes. Baixou o arquivo.";
+  } catch (e) {
+    senhaEl.value = "";
+    m.textContent = "Erro: " + (e && e.message ? e.message : "usuário ou senha incorretos.");
+  } finally {
+    btn.disabled = false;
+  }
+}
+document.getElementById("f").addEventListener("submit", gerar);
+</script>
+</body>
+</html>
